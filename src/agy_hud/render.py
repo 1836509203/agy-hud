@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from agy_hud.config import get_agy_cli_dir
 from agy_hud.git_info import GitInfo, format_project_path, get_git_info
 from agy_hud.i18n import t
 from agy_hud.themes import RESET, Theme, resolve_theme
@@ -117,6 +120,22 @@ def make_bar(pct: float, fill_role: str, theme: Theme, width: int, style: str = 
     return "".join(out)
 
 
+GEMINI_PREFIX_RE = re.compile(r"^gemini\s+(?:\d+(?:\.\d+)?\s+)?", re.IGNORECASE)
+
+
+def parse_model_string(raw_name: str, model_id: str = "", effort: str = "") -> tuple[str, str, str]:
+    """Parse a model display/id string into (clean_name, effort_key, model_id)."""
+    match = EFFORT_TAG_RE.search(raw_name)
+    if match:
+        if not effort:
+            effort = match.group(1)
+        clean_name = EFFORT_TAG_RE.sub("", raw_name).strip()
+    else:
+        clean_name = raw_name.strip()
+
+    return clean_name, effort.strip().lower(), (model_id or raw_name).strip()
+
+
 def parse_model(data: dict[str, Any]) -> tuple[str, str, str]:
     model_obj = data.get("model", {})
     if isinstance(model_obj, dict):
@@ -128,24 +147,102 @@ def parse_model(data: dict[str, Any]) -> tuple[str, str, str]:
         model_id = raw_name
         effort = ""
 
-    match = EFFORT_TAG_RE.search(raw_name)
-    if match:
-        if not effort:
-            effort = match.group(1)
-        clean_name = EFFORT_TAG_RE.sub("", raw_name).strip()
-    else:
-        clean_name = raw_name.strip()
-
-    return clean_name, effort.strip().lower(), model_id
+    return parse_model_string(raw_name, model_id=model_id, effort=effort)
 
 
-def build_model_badge(clean_name: str, effort_key: str, show_effort: bool, theme: Theme) -> str:
-    inner = clean_name
+def _format_model_inner(name: str, effort_key: str, show_effort: bool) -> str:
     if show_effort and effort_key:
         sym = EFFORT_SYMBOLS.get(effort_key, "")
         txt = EFFORT_TEXT.get(effort_key, effort_key)
-        inner = f"{clean_name} {sym} {txt}" if sym else f"{clean_name} {txt}"
-    return theme.fg(f"[{inner}]", "model", bold=True)
+        return f"{name} {sym} {txt}" if sym else f"{name} {txt}"
+    return name
+
+
+def build_model_badge(clean_name: str, effort_key: str, show_effort: bool, theme: Theme) -> str:
+    return theme.fg(f"[{_format_model_inner(clean_name, effort_key, show_effort)}]", "model", bold=True)
+
+
+def shorten_role_model_name(clean_name: str) -> str:
+    """Shorten verbose Gemini version prefixes for compact Orchestrator role display."""
+    stripped = GEMINI_PREFIX_RE.sub("", clean_name.strip()).strip()
+    return stripped or clean_name.strip()
+
+
+def build_orchestrator_badge(
+    planner: tuple[str, str, str],
+    executor: tuple[str, str, str],
+    show_effort: bool,
+    theme: Theme,
+) -> str:
+    """Render Orchestrator badge showing both Planner and Executor models."""
+    p_inner = _format_model_inner(shorten_role_model_name(planner[0]), planner[1], show_effort)
+    e_inner = _format_model_inner(shorten_role_model_name(executor[0]), executor[1], show_effort)
+    return theme.fg(f"[Orchestrator: {p_inner} → {e_inner}]", "model", bold=True)
+
+
+def _load_cli_settings() -> dict[str, Any]:
+    settings_path = get_agy_cli_dir() / "settings.json"
+    if not settings_path.is_file():
+        return {}
+    try:
+        obj = json.loads(settings_path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_orchestrator_model(clean_name: str, model_id: str, data: dict[str, Any]) -> bool:
+    probe = f"{clean_name} {model_id}".lower()
+    if "orchestrator" in probe or "coordinator" in probe:
+        return True
+    orch = data.get("orchestrator")
+    return isinstance(orch, dict) and bool(orch)
+
+
+def resolve_orchestrator_roles(
+    clean_name: str,
+    model_id: str,
+    data: dict[str, Any],
+) -> tuple[tuple[str, str, str], tuple[str, str, str]] | None:
+    """Resolve (planner, executor) model tuples when running in Orchestrator mode."""
+    eff_clean, eff_id = clean_name, model_id
+    cli_settings: dict[str, Any] | None = None
+
+    if not is_orchestrator_model(clean_name, model_id, data):
+        if not data.get("_use_cli_settings"):
+            return None
+        cli_settings = _load_cli_settings()
+        settings_model = str(cli_settings.get("model") or "").strip()
+        if not settings_model:
+            return None
+        s_clean, _, s_id = parse_model_string(settings_model)
+        if not is_orchestrator_model(s_clean, s_id, {}):
+            return None
+        eff_clean, eff_id = s_clean, s_id
+
+    orch = data.get("orchestrator")
+    if not isinstance(orch, dict):
+        if cli_settings is None:
+            cli_settings = _load_cli_settings()
+        orch = cli_settings.get("orchestrator")
+    if not isinstance(orch, dict):
+        orch = {}
+
+    planner_raw = str(orch.get("planner") or "").strip()
+    if not planner_raw:
+        probe = f"{eff_clean} {eff_id}".lower()
+        if "argon" in probe or "g1-pro" in probe:
+            planner_raw = "Gemini 4 Argon"
+        elif "carbon" in probe:
+            planner_raw = "Gemini 4 Carbon"
+        elif "opus" in probe:
+            planner_raw = "Claude Opus 5.5"
+        else:
+            planner_raw = "Gemini 4 Neon"
+
+    # Antigravity CLI omits executor from settings.json when set to default (Gemini 4 Hydrogen)
+    executor_raw = str(orch.get("executor") or "").strip() or "Gemini 4 Hydrogen"
+    return parse_model_string(planner_raw), parse_model_string(executor_raw)
 
 
 def build_project_part(
@@ -230,6 +327,78 @@ def select_quota_keys(quota: dict[str, Any], clean_name: str, model_id: str) -> 
     if not k7:
         k7 = next((k for k in quota if _is_weekly_key(k)), None)
     return k5, k7
+
+
+@dataclass
+class QuotaPool:
+    """Resolved 5h/7d quota bucket pair with display labels."""
+
+    label_5h: str
+    item_5h: dict[str, Any] | None
+    label_7d: str
+    item_7d: dict[str, Any] | None
+
+
+def _quota_pool_tag(k5: str | None, k7: str | None, role_clean: str) -> str:
+    if (k5, k7) == ("gemini-5h", "gemini-weekly"):
+        return ""
+    keys_probe = f"{k5 or ''} {k7 or ''}".lower()
+    if "3p-" in keys_probe:
+        return "3P"
+    short = shorten_role_model_name(role_clean)
+    return short.split()[0] if short else ""
+
+
+def _pool_sort_key(item: tuple[tuple[str | None, str | None], str]) -> int:
+    (k5, k7), _ = item
+    if (k5, k7) == ("gemini-5h", "gemini-weekly"):
+        return 0
+    if k5 is not None and k7 is not None:
+        return 1
+    return 2
+
+
+def select_quota_pools(
+    quota: dict[str, Any],
+    clean_name: str,
+    model_id: str,
+    lang: str,
+    orchestrator_roles: tuple[tuple[str, str, str], tuple[str, str, str]] | None = None,
+) -> list[QuotaPool]:
+    """Select one or more deduplicated quota pools for the active model(s)."""
+    base_5h = t(lang, "quota_5h")
+    base_7d = t(lang, "quota_7d")
+    if not isinstance(quota, dict) or not quota:
+        return []
+
+    if orchestrator_roles is None:
+        k5, k7 = select_quota_keys(quota, clean_name, model_id)
+        q5 = quota.get(k5) if k5 else None
+        q7 = quota.get(k7) if k7 else None
+        return [QuotaPool(base_5h, q5, base_7d, q7)] if (q5 or q7) else []
+
+    (p_clean, _, p_id), (e_clean, _, e_id) = orchestrator_roles
+    p_keys = select_quota_keys(quota, p_clean, p_id)
+    e_keys = select_quota_keys(quota, e_clean, e_id)
+
+    if p_keys == e_keys:
+        k5, k7 = p_keys
+        q5 = quota.get(k5) if k5 else None
+        q7 = quota.get(k7) if k7 else None
+        return [QuotaPool(base_5h, q5, base_7d, q7)] if (q5 or q7) else []
+
+    entries = sorted([(p_keys, p_clean), (e_keys, e_clean)], key=_pool_sort_key)
+    pools: list[QuotaPool] = []
+    for (k5, k7), role_clean in entries:
+        q5 = quota.get(k5) if k5 else None
+        q7 = quota.get(k7) if k7 else None
+        if not q5 and not q7:
+            continue
+        tag = _quota_pool_tag(k5, k7, role_clean)
+        lbl5 = f"{tag} {base_5h}" if tag else base_5h
+        lbl7 = f"{tag} {base_7d}" if tag else base_7d
+        pools.append(QuotaPool(lbl5, q5, lbl7, q7))
+    return pools
 
 
 def render_context_entry(
@@ -491,10 +660,28 @@ def _build_header_line(
     return _join([model_badge, *alert_badges], sep)
 
 
+def _pick_context_row(
+    ctx: dict[str, Any],
+    display: dict[str, Any],
+    lang: str,
+    theme: Theme,
+    bar_w: int,
+    align_w: int,
+    max_w: int,
+) -> str:
+    ctx_candidates = [
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=True),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=False, show_cache=False, show_total=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
+    ]
+    return next((r for r in ctx_candidates if not r or visible_width(r) <= max_w), ctx_candidates[-1])
+
+
 def _build_telemetry_lines(
     ctx: dict[str, Any],
-    q5_item: dict[str, Any] | None,
-    q7_item: dict[str, Any] | None,
+    pools: list[QuotaPool],
     display: dict[str, Any],
     lang: str,
     theme: Theme,
@@ -503,59 +690,80 @@ def _build_telemetry_lines(
     max_w: int,
 ) -> list[str]:
     bar_w = adaptive_bar_width(term_width)
-    lbl_5h = t(lang, "quota_5h")
-    lbl_7d = t(lang, "quota_7d")
+    show_quota = bool(display.get("showQuota", True))
+
+    active_entries: list[tuple[str, dict[str, Any]]] = []
+    if show_quota:
+        for pool in pools:
+            for lbl, item in ((pool.label_5h, pool.item_5h), (pool.label_7d, pool.item_7d)):
+                if item and item.get("remaining_fraction") is not None:
+                    active_entries.append((lbl, item))
 
     ctx_inline = render_context_entry(ctx, display, lang, theme, bar_width=bar_w)
-    q5_inline = render_quota_entry(lbl_5h, q5_item, display, lang, theme, bar_width=bar_w)
-    q7_inline = render_quota_entry(lbl_7d, q7_item, display, lang, theme, bar_width=bar_w)
-    combined = _join([ctx_inline, q5_inline, q7_inline], sep)
+    quota_inlines = [
+        render_quota_entry(lbl, item, display, lang, theme, bar_width=bar_w)
+        for lbl, item in active_entries
+    ]
+    combined = _join([ctx_inline, *quota_inlines], sep)
     if combined and visible_width(combined) <= max_w:
         return [combined]
 
-    # Column-aligned vertical stacking (claude-hud label-align style, CJK-width accurate)
-    active_labels = [t(lang, "context")]
-    if q5_item and display.get("showQuota", True):
-        active_labels.append(lbl_5h)
-    if q7_item and display.get("showQuota", True):
-        active_labels.append(lbl_7d)
-    align_w = max(visible_width(lb) for lb in active_labels)
+    # 2-line attempt: aligned Context line + all quota entries on one line
+    if active_entries:
+        first_lbl, first_item = active_entries[0]
+        align_w_single = max(visible_width(t(lang, "context")), visible_width(first_lbl))
+        q_first = render_quota_entry(first_lbl, first_item, display, lang, theme, bar_width=bar_w, label_width=align_w_single, pct_pad=3)
+        q_rest = [
+            render_quota_entry(lbl, item, display, lang, theme, bar_width=bar_w)
+            for lbl, item in active_entries[1:]
+        ]
+        quota_one_line = _join([q_first, *q_rest], sep)
+        if quota_one_line and visible_width(quota_one_line) <= max_w:
+            ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w_single, max_w)
+            return [ln for ln in (ctx_row, quota_one_line) if ln]
 
-    ctx_candidates = [
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=True),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=False, show_cache=False, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
-    ]
-    ctx_row = next((r for r in ctx_candidates if not r or visible_width(r) <= max_w), ctx_candidates[-1])
+    # Column-aligned vertical stacking per pool (claude-hud label-align style, CJK-width accurate)
+    leading_labels = [t(lang, "context")]
+    if show_quota:
+        for pool in pools:
+            if pool.item_5h and pool.item_5h.get("remaining_fraction") is not None:
+                leading_labels.append(pool.label_5h)
+            elif pool.item_7d and pool.item_7d.get("remaining_fraction") is not None:
+                leading_labels.append(pool.label_7d)
+    align_w = max(visible_width(lb) for lb in leading_labels)
 
     lines: list[str] = []
+    ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w, max_w)
     if ctx_row:
         lines.append(ctx_row)
 
-    q5_aligned = render_quota_entry(lbl_5h, q5_item, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3)
-    if q5_aligned:
-        q7_pair = render_quota_entry(lbl_7d, q7_item, display, lang, theme, bar_width=bar_w)
-        quota_combined = _join([q5_aligned, q7_pair], sep)
-    else:
-        quota_combined = render_quota_entry(lbl_7d, q7_item, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3)
-    if quota_combined and visible_width(quota_combined) <= max_w:
-        lines.append(quota_combined)
+    if not show_quota:
         return lines
 
-    for lbl, item in ((lbl_5h, q5_item), (lbl_7d, q7_item)):
-        if not item:
+    for pool in pools:
+        q5_aligned = render_quota_entry(pool.label_5h, pool.item_5h, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3)
+        if q5_aligned:
+            q7_pair = render_quota_entry(pool.label_7d, pool.item_7d, display, lang, theme, bar_width=bar_w)
+            quota_combined = _join([q5_aligned, q7_pair], sep)
+        else:
+            quota_combined = render_quota_entry(pool.label_7d, pool.item_7d, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3)
+        if quota_combined and visible_width(quota_combined) <= max_w:
+            lines.append(quota_combined)
             continue
-        row_candidates = [
-            render_quota_entry(lbl, item, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_time=True),
-            render_quota_entry(lbl, item, display, lang, theme, bar_width=max(4, bar_w - 2), label_width=align_w, pct_pad=3, show_time=True),
-            render_quota_entry(lbl, item, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_time=True),
-            render_quota_entry(lbl, item, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_time=False),
-        ]
-        chosen = next((r for r in row_candidates if not r or visible_width(r) <= max_w), row_candidates[-1])
-        if chosen:
-            lines.append(chosen)
+
+        for lbl, item in ((pool.label_5h, pool.item_5h), (pool.label_7d, pool.item_7d)):
+            if not item or item.get("remaining_fraction") is None:
+                continue
+            lbl_w = max(align_w, visible_width(lbl))
+            row_candidates = [
+                render_quota_entry(lbl, item, display, lang, theme, bar_width=bar_w, label_width=lbl_w, pct_pad=3, show_time=True),
+                render_quota_entry(lbl, item, display, lang, theme, bar_width=max(4, bar_w - 2), label_width=lbl_w, pct_pad=3, show_time=True),
+                render_quota_entry(lbl, item, display, lang, theme, bar_width=0, label_width=lbl_w, pct_pad=3, show_time=True),
+                render_quota_entry(lbl, item, display, lang, theme, bar_width=0, label_width=lbl_w, pct_pad=3, show_time=False),
+            ]
+            chosen = next((r for r in row_candidates if not r or visible_width(r) <= max_w), row_candidates[-1])
+            if chosen:
+                lines.append(chosen)
 
     return lines
 
@@ -584,11 +792,13 @@ def render_hud(
 
     # 1. Model & effort
     clean_model, effort_key, model_id = parse_model(data)
-    model_badge = (
-        build_model_badge(clean_model, effort_key, bool(display.get("showEffort", True)), theme)
-        if display.get("showModel", True)
-        else ""
-    )
+    orchestrator_roles = resolve_orchestrator_roles(clean_model, model_id, data)
+    if not display.get("showModel", True):
+        model_badge = ""
+    elif orchestrator_roles is not None:
+        model_badge = build_orchestrator_badge(*orchestrator_roles, bool(display.get("showEffort", True)), theme)
+    else:
+        model_badge = build_model_badge(clean_model, effort_key, bool(display.get("showEffort", True)), theme)
 
     # 2. Project & Git
     ws = data.get("workspace") or {}
@@ -658,9 +868,7 @@ def render_hud(
     # 5. Context & Quota
     ctx = data.get("context_window") or {}
     quota = data.get("quota") or {}
-    k5, k7 = select_quota_keys(quota, clean_model, model_id)
-    q5_item = quota.get(k5) if k5 else None
-    q7_item = quota.get(k7) if k7 else None
+    pools = select_quota_pools(quota, clean_model, model_id, lang, orchestrator_roles=orchestrator_roles)
 
     header_lines: list[str] = []
     if layout == "compact":
@@ -668,13 +876,28 @@ def render_hud(
         ctx_short = render_context_entry(
             ctx, display, lang, theme, bar_width=bar_w, show_ratio=False, show_cache=False, show_total=False
         )
-        q5_short = render_quota_entry(t(lang, "quota_5h"), q5_item, display, lang, theme, bar_width=0)
-        q7_short = render_quota_entry(t(lang, "quota_7d"), q7_item, display, lang, theme, bar_width=0)
+        quota_shorts = [
+            seg
+            for pool in pools
+            for lbl, item in ((pool.label_5h, pool.item_5h), (pool.label_7d, pool.item_7d))
+            if (seg := render_quota_entry(lbl, item, display, lang, theme, bar_width=0))
+        ]
+        quota_primaries = [
+            seg
+            for pool in pools
+            if (
+                seg := (
+                    render_quota_entry(pool.label_5h, pool.item_5h, display, lang, theme, bar_width=0)
+                    or render_quota_entry(pool.label_7d, pool.item_7d, display, lang, theme, bar_width=0)
+                )
+            )
+        ]
         proj = build_project_part(dir_name, git_info, theme, include_ab=bool(display.get("showGitAheadBehind", True)))
         compact_candidates = [
-            [model_badge, ctx_short, proj, q5_short, q7_short, state_badge, *alert_badges, vim_badge],
-            [model_badge, ctx_short, proj, q5_short, *alert_badges],
-            [model_badge, ctx_short, q5_short, *alert_badges],
+            [model_badge, ctx_short, proj, *quota_shorts, state_badge, *alert_badges, vim_badge],
+            [model_badge, ctx_short, proj, *quota_primaries, *alert_badges],
+            [model_badge, ctx_short, *quota_primaries, *alert_badges],
+            [model_badge, ctx_short, *(quota_primaries[:1]), *alert_badges],
             [model_badge, ctx_short, *alert_badges],
         ]
         chosen_compact = next(
@@ -701,8 +924,7 @@ def render_hud(
         )
         telemetry_lines = _build_telemetry_lines(
             ctx=ctx,
-            q5_item=q5_item,
-            q7_item=q7_item,
+            pools=pools,
             display=display,
             lang=lang,
             theme=theme,

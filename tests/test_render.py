@@ -132,6 +132,51 @@ class TestRender(unittest.TestCase):
         self.assertNotIn("85%", plain)
         self.assertNotIn("68%", plain)
 
+    def test_orchestrator_argon_planner_and_hydrogen_executor_shows_both_quota_pools(self) -> None:
+        for lang, expected_7d_lbl in (("en", "Argon 7d"), ("zh-Hans", "Argon 周限")):
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["language"] = lang
+            cfg["theme"] = "catppuccin-latte"
+            for width in (160, 120, 100, 82, 58):
+                payload = sample_payload(width)
+                payload["model"] = {"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)"}
+                payload["orchestrator"] = {"planner": "Gemini 4 Argon (High)"}
+                lines = render_hud(
+                    payload,
+                    cfg,
+                    transcript_summary=TranscriptSummary(),
+                    git_info_override=GitInfo(branch="main"),
+                    use_git_override=True,
+                )
+                plain_lines = [strip_ansi(ln) for ln in lines]
+                plain = "\n".join(plain_lines)
+                self.assertIn("[Orchestrator: Argon ◑ high → Hydrogen]", plain_lines[0])
+                # Both general Gemini pool (85% 5h, 68% 7d) and Argon weekly-only pool (94%) appear
+                self.assertIn("85%", plain)
+                self.assertIn("68%", plain)
+                self.assertIn("94%", plain)
+                self.assertIn(expected_7d_lbl, plain)
+                for ln in plain_lines:
+                    self.assertLessEqual(visible_width(ln), width - 2, f"Overflow at width={width}, lang={lang}: {ln}")
+
+    def test_orchestrator_same_pool_deduplicates(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        payload = sample_payload(120)
+        payload["model"] = {"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)"}
+        payload["orchestrator"] = {"planner": "Gemini 4 Neon (XHigh)", "executor": "Gemini 4 Hydrogen"}
+        lines = render_hud(
+            payload,
+            cfg,
+            transcript_summary=TranscriptSummary(),
+            git_info_override=GitInfo(branch="main"),
+            use_git_override=True,
+        )
+        plain = "\n".join(strip_ansi(ln) for ln in lines)
+        self.assertIn("[Orchestrator: Neon ◕ xhigh → Hydrogen]", plain)
+        self.assertEqual(plain.count("85%"), 1)
+        self.assertEqual(plain.count("68%"), 1)
+        self.assertNotIn("94%", plain)
+
 
 if __name__ == "__main__":
     unittest.main()

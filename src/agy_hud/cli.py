@@ -333,6 +333,7 @@ def cmd_render_stdin() -> int:
         return 0
 
     try:
+        data["_use_cli_settings"] = True
         cfg = load_config()
         for ln in render_hud(data, cfg):
             print(ln)
