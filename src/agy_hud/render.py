@@ -596,13 +596,18 @@ def render_agents_lines(
     recent_done = [
         a
         for a in summary.agents
-        if a.status == "completed" and a.end_ts > 0 and 0 <= (now_ts - a.end_ts) <= COMPLETED_AGENT_RETENTION_SEC
+        if a.status in ("completed", "failed") and a.end_ts > 0 and 0 <= (now_ts - a.end_ts) <= COMPLETED_AGENT_RETENTION_SEC
     ][-rem_slots:] if rem_slots > 0 else []
 
     chosen: list[AgentActivity] = [*running, *recent_done]
     lines: list[str] = []
     for ag in chosen:
-        icon = theme.fg("◐", "warn") if ag.status == "running" else theme.fg("✓", "ctx_ok")
+        if ag.status == "running":
+            icon = theme.fg("◐", "warn")
+        elif ag.status == "failed":
+            icon = theme.fg("✗", "crit")
+        else:
+            icon = theme.fg("✓", "ctx_ok")
         role_txt = theme.fg(truncate_plain(ag.role, 26), "agent")
         model_txt = f" {theme.fg(f'[{ag.model}]', 'subtext')}" if ag.model else ""
         elapsed = format_elapsed_sec((ag.end_ts or now_ts) - ag.start_ts) if ag.start_ts > 0 else ""

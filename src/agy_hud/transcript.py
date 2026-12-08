@@ -15,6 +15,8 @@ from agy_hud.width import truncate_plain
 MCP_TOOL_RE = re.compile(r"^mcp__.+__.+$")
 CONV_ID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,})"')
 SENDER_ID_RE = re.compile(r"\bsender=([0-9a-fA-F-]{8,})")
+SUBAGENT_SYS_ID_RE = re.compile(r'\bwith id\s+"([0-9a-fA-F-]{8,})"')
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 MAX_TAIL_BYTES = 1_048_576  # 1 MB cap to keep parsing under ~10ms
 
 
@@ -22,7 +24,7 @@ MAX_TAIL_BYTES = 1_048_576  # 1 MB cap to keep parsing under ~10ms
 class AgentActivity:
     role: str
     model: str = ""
-    status: str = "running"  # "running" | "completed"
+    status: str = "running"  # "running" | "completed" | "failed"
     conversation_id: str = ""
     start_ts: float = 0.0
     end_ts: float = 0.0
@@ -181,6 +183,25 @@ def parse_transcript(data: dict[str, Any], now_ts: float | None = None) -> Trans
     agents_by_id: dict[str, AgentActivity] = {}
     all_agents: list[AgentActivity] = []
 
+    def _flush_unlinked_spawns(end_ts: float) -> None:
+        if not pending_agent_spawns:
+            return
+        for ag in pending_agent_spawns:
+            if ag.status == "running" and not ag.conversation_id:
+                ag.status = "failed"
+                ag.end_ts = end_ts
+        pending_agent_spawns.clear()
+
+    def _extract_kill_ids(args: dict[str, Any]) -> list[str]:
+        raw = args.get("ConversationIds")
+        if raw is None:
+            return []
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, str):
+            return UUID_RE.findall(raw)
+        return []
+
     for raw_line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
         raw_line = raw_line.strip()
         if not raw_line:
@@ -201,6 +222,7 @@ def parse_transcript(data: dict[str, Any], now_ts: float | None = None) -> Trans
                 for name, _ in pending_tools:
                     summary.completed_tools[name] += 1
                 pending_tools.clear()
+            _flush_unlinked_spawns(step_ts)
             if tcs:
                 for tc in tcs:
                     if not isinstance(tc, dict):
@@ -224,27 +246,52 @@ def parse_transcript(data: dict[str, Any], now_ts: float | None = None) -> Trans
                                 if ag.status == "running":
                                     ag.status = "completed"
                                     ag.end_ts = step_ts
+                        elif action == "kill":
+                            for cid in _extract_kill_ids(args):
+                                if cid in agents_by_id and agents_by_id[cid].status == "running":
+                                    agents_by_id[cid].status = "completed"
+                                    agents_by_id[cid].end_ts = step_ts
         elif step_type == "USER_INPUT":
             if pending_tools:
                 for name, _ in pending_tools:
                     summary.completed_tools[name] += 1
                 pending_tools.clear()
+            _flush_unlinked_spawns(step_ts)
         elif step_type == "SYSTEM_MESSAGE":
             for match in SENDER_ID_RE.finditer(content):
                 sid = match.group(1)
                 if sid in agents_by_id and agents_by_id[sid].status == "running":
                     agents_by_id[sid].status = "completed"
                     agents_by_id[sid].end_ts = step_ts
-        elif pending_tools and status in ("DONE", "ERROR", "CANCELED"):
-            done_name, _ = pending_tools.pop(0)
-            summary.completed_tools[done_name] += 1
-            if done_name == "invoke_subagent" and pending_agent_spawns:
+            low_content = content.lower()
+            if "subagents and background tasks have been stopped" in low_content:
+                for ag in all_agents:
+                    if ag.status == "running":
+                        ag.status = "failed"
+                        ag.end_ts = step_ts
+            elif any(kw in low_content for kw in ("encountered an error", "stopped", "failed", "terminated", "killed")):
+                for match in SUBAGENT_SYS_ID_RE.finditer(content):
+                    sid = match.group(1)
+                    if sid in agents_by_id and agents_by_id[sid].status == "running":
+                        agents_by_id[sid].status = "failed"
+                        agents_by_id[sid].end_ts = step_ts
+        else:
+            # Bind spawned subagent conversationIds directly from content so background
+            # tools or out-of-order completions never shift the spawn queue.
+            if pending_agent_spawns:
                 found_ids = CONV_ID_RE.findall(content)
                 for cid in found_ids:
                     if pending_agent_spawns:
                         ag = pending_agent_spawns.pop(0)
                         ag.conversation_id = cid
                         agents_by_id[cid] = ag
+
+            if pending_tools and (
+                status in ("DONE", "ERROR", "CANCELED")
+                or (status == "RUNNING" and "Tool is running as a background task" in content)
+            ):
+                done_name, _ = pending_tools.pop(0)
+                summary.completed_tools[done_name] += 1
 
     raw_state = str(data.get("agent_state") or "").strip().lower()
     if raw_state == "idle" and pending_tools:
