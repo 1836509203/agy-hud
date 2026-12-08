@@ -40,7 +40,7 @@ the user already answered in their prompt):
 4. **Language**:
    - `en` (Recommended), `zh-Hans` (简体中文), or `zh-Hant` (繁體中文).
 5. **Fine-tuning (optional multi-select)**:
-   - Toggle `showTools`, `showAgents`, `showSessionTitle`, `showCacheHit`, `showSessionTokens`, `showDuration`, `showSeparators`, or change `barStyle` (`block` / `line` / `dot`) and `quotaValueMode` (`remaining` / `used`).
+   - Toggle `showTools`, `showAgents`, `showSessionTitle`, `showCacheHit`, `showSessionTokens`, `showTokenSpeed`, `showDuration`, `showSeparators`, or change `barStyle` (`block` / `line` / `dot`) and `quotaValueMode` (`remaining` / `used`).
 
 ## Step 3: Save and preview
 

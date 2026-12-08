@@ -11,6 +11,7 @@ from typing import Any
 from agy_hud.config import get_agy_cli_dir
 from agy_hud.git_info import GitInfo, format_project_path, get_git_info
 from agy_hud.i18n import t
+from agy_hud.speed import estimate_token_speed, format_token_speed
 from agy_hud.themes import RESET, Theme, resolve_theme
 from agy_hud.transcript import AgentActivity, TranscriptSummary, parse_transcript
 from agy_hud.width import adaptive_bar_width, pad_right_width, truncate_plain, visible_width
@@ -412,6 +413,8 @@ def render_context_entry(
     show_ratio: bool = True,
     show_cache: bool = True,
     show_total: bool = True,
+    token_speed: float | None = None,
+    show_speed: bool = True,
 ) -> str:
     ctx_limit = ctx.get("context_window_size") or 0
     if ctx_limit <= 0:
@@ -475,6 +478,11 @@ def render_context_entry(
 
     if show_total and display.get("showSessionTokens", True) and cumulative > 0:
         extras.append(theme.fg(f"{t(lang, 'tokens')} {format_tokens(cumulative)}", "subtext"))
+
+    if show_speed and display.get("showTokenSpeed", True):
+        speed_str = format_token_speed(token_speed)
+        if speed_str:
+            extras.append(theme.fg(speed_str, "usage_ok"))
 
     if extras:
         dot = theme.fg(" · ", "overlay")
@@ -668,13 +676,15 @@ def _pick_context_row(
     bar_w: int,
     align_w: int,
     max_w: int,
+    token_speed: float | None = None,
 ) -> str:
     ctx_candidates = [
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=True),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=False, show_cache=False, show_total=False),
-        render_context_entry(ctx, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=True, token_speed=token_speed, show_speed=True),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=False, token_speed=token_speed, show_speed=True),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=True, show_total=False, token_speed=token_speed, show_speed=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False, token_speed=token_speed, show_speed=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=bar_w, label_width=align_w, pct_pad=3, show_ratio=False, show_cache=False, show_total=False, token_speed=token_speed, show_speed=False),
+        render_context_entry(ctx, display, lang, theme, bar_width=0, label_width=align_w, pct_pad=3, show_ratio=True, show_cache=False, show_total=False, token_speed=token_speed, show_speed=False),
     ]
     return next((r for r in ctx_candidates if not r or visible_width(r) <= max_w), ctx_candidates[-1])
 
@@ -688,6 +698,7 @@ def _build_telemetry_lines(
     sep: str,
     term_width: int,
     max_w: int,
+    token_speed: float | None = None,
 ) -> list[str]:
     bar_w = adaptive_bar_width(term_width)
     show_quota = bool(display.get("showQuota", True))
@@ -699,7 +710,7 @@ def _build_telemetry_lines(
                 if item and item.get("remaining_fraction") is not None:
                     active_entries.append((lbl, item))
 
-    ctx_inline = render_context_entry(ctx, display, lang, theme, bar_width=bar_w)
+    ctx_inline = render_context_entry(ctx, display, lang, theme, bar_width=bar_w, token_speed=token_speed)
     quota_inlines = [
         render_quota_entry(lbl, item, display, lang, theme, bar_width=bar_w)
         for lbl, item in active_entries
@@ -719,7 +730,7 @@ def _build_telemetry_lines(
         ]
         quota_one_line = _join([q_first, *q_rest], sep)
         if quota_one_line and visible_width(quota_one_line) <= max_w:
-            ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w_single, max_w)
+            ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w_single, max_w, token_speed=token_speed)
             return [ln for ln in (ctx_row, quota_one_line) if ln]
 
     # Column-aligned vertical stacking per pool (claude-hud label-align style, CJK-width accurate)
@@ -733,7 +744,7 @@ def _build_telemetry_lines(
     align_w = max(visible_width(lb) for lb in leading_labels)
 
     lines: list[str] = []
-    ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w, max_w)
+    ctx_row = _pick_context_row(ctx, display, lang, theme, bar_w, align_w, max_w, token_speed=token_speed)
     if ctx_row:
         lines.append(ctx_row)
 
@@ -775,6 +786,8 @@ def render_hud(
     transcript_summary: TranscriptSummary | None = None,
     git_info_override: GitInfo | None = None,
     use_git_override: bool = False,
+    token_speed_override: float | None = None,
+    use_speed_override: bool = False,
     now_ts: float | None = None,
 ) -> list[str]:
     """Render the complete status line as a list of ANSI-colored lines."""
@@ -865,17 +878,29 @@ def render_hud(
     title_raw = str(data.get("conversation_title") or data.get("session_title") or "").strip()
     custom_line = str(display.get("customLine") or "").strip()
 
-    # 5. Context & Quota
+    # 5. Context & Quota & Token Speed
     ctx = data.get("context_window") or {}
     quota = data.get("quota") or {}
     pools = select_quota_pools(quota, clean_model, model_id, lang, orchestrator_roles=orchestrator_roles)
+
+    if not display.get("showTokenSpeed", True):
+        token_speed = None
+    elif use_speed_override:
+        token_speed = token_speed_override
+    else:
+        token_speed = estimate_token_speed(data, now_ts=now_ts)
 
     header_lines: list[str] = []
     if layout == "compact":
         bar_w = adaptive_bar_width(term_width)
         ctx_short = render_context_entry(
-            ctx, display, lang, theme, bar_width=bar_w, show_ratio=False, show_cache=False, show_total=False
+            ctx, display, lang, theme, bar_width=bar_w, show_ratio=False, show_cache=False, show_total=False, show_speed=False
         )
+        speed_badge = ""
+        if display.get("showTokenSpeed", True):
+            speed_str = format_token_speed(token_speed)
+            if speed_str:
+                speed_badge = theme.fg(speed_str, "usage_ok")
         quota_shorts = [
             seg
             for pool in pools
@@ -894,6 +919,7 @@ def render_hud(
         ]
         proj = build_project_part(dir_name, git_info, theme, include_ab=bool(display.get("showGitAheadBehind", True)))
         compact_candidates = [
+            [model_badge, ctx_short, speed_badge, proj, *quota_shorts, state_badge, *alert_badges, vim_badge],
             [model_badge, ctx_short, proj, *quota_shorts, state_badge, *alert_badges, vim_badge],
             [model_badge, ctx_short, proj, *quota_primaries, *alert_badges],
             [model_badge, ctx_short, *quota_primaries, *alert_badges],
@@ -931,6 +957,7 @@ def render_hud(
             sep=sep,
             term_width=term_width,
             max_w=max_w,
+            token_speed=token_speed,
         )
         header_lines = [ln for ln in (line1, *telemetry_lines) if ln]
 

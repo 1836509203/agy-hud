@@ -153,6 +153,7 @@ python3 ~/.gemini/config/plugins/agy-hud/bin/agy-hud.py --doctor
     "showContextTokens": true,
     "showCacheHit": true,
     "showSessionTokens": true,
+    "showTokenSpeed": true,
     "showQuota": true,
     "showQuotaBar": true,
     "showQuotaReset": true,
